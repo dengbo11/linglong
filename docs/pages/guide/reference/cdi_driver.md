@@ -240,3 +240,156 @@ ll-cli run org.example.demo -- bash
 - 玲珑配置格式错误、路径错误
 - 残留配置
 
+自动刷新由 systemd 管理，触发规则如下：
+
+| 触发条件 | 刷新范围 |
+| --- | --- |
+| 系统开机 | 全部源配置 |
+| `/etc/linglong/cdi-drv/` 中的源配置新增、修改或删除 | 全部源配置 |
+| 某个配置的 `watchPathChanged` 依赖变化 | 仅该配置 |
+| 提交刷新请求 | 请求指定的全部或单个配置 |
+
+启用开机刷新、配置目录监听和请求自动处理：
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now ll-cdi-drv-config.path ll-cdi-drv-refresh.path ll-cdi-drv-config.service
+```
+
+`watchPathChanged` 对应的监听在配置刷新时同步并启动，无需逐个手动启用。设备新增、移除或更换后，需要管理员手动刷新，或由外部事件源提交请求。
+
+项目的 `91-linglong.preset` 声明了这三个入口的默认启用策略。安装脚本可以应用该策略；管理员也可以使用上面的命令显式启用。仅安装 preset 文件不会立即启用或启动单元。
+
+### 5. 更新、移除和排查
+
+卸载驱动时删除其源配置，刷新会清理对应的监听和产物。需要立即清理时，在删除源配置后执行：
+
+```bash
+sudo ll-cdi-drv refresh nvidia
+```
+
+普通运行时配置中手工声明的设备引用也需要由维护方同步更新。
+
+通过 systemd 执行的刷新可以这样排查：
+
+```bash
+journalctl -u ll-cdi-drv-config.service -u ll-cdi-drv-refresh.service
+systemctl status ll-cdi-drv-config.path ll-cdi-drv-refresh.path
+systemctl status ll-cdi-drv-watch@nvidia.path
+journalctl -u ll-cdi-drv-request@nvidia.service
+```
+
+产物缺失时，检查生成器标准输出、必需路径和 DRM 匹配条件。修复错误后重新执行刷新或提交请求，失败请求不会自动重试。手动刷新正常而文件变化未触发刷新时，检查固定入口的状态和动态 `.path` 中的监听路径。
+
+## 规范
+
+源配置字段定义见源码中的 `libs/cdi_drv/schema.json`。本节描述配置含义和运行时选择规则。
+
+### 源配置字段
+
+隐藏文件和配置名不合法的文件不参与配置枚举。每个合法的 `.json` 文件使用独立的配置名；源配置读取普通文件，目录和符号链接会被跳过。
+
+| 字段 | 类型和含义 |
+| --- | --- |
+| `version` | 必填字符串，值为 `"1"` |
+| `generator` | 必填，`command` 或 `linglong` |
+| `autoEnable` | 布尔值，默认 `true`，控制是否写入该配置的默认设备引用 |
+| `defaultDevice` | 默认启用的最终设备名；内置生成器没有设备配置时，用于命名单个设备。省略时的行为见下文 |
+| `watchPathChanged` | 驱动文件、库和生成工具等依赖的绝对路径数组 |
+| `argv` | `command` 生成器的程序和参数数组，首项为非空程序名 |
+| `timeout` | `command` 生成器的执行超时，单位为秒，整数，默认 `30`；小于等于 `0` 表示不限制执行时间 |
+| `kind` | `linglong` 生成器的设备类别，格式为 `<vendor>/<class>` |
+| `profile` | `linglong` 生成器的公共资源配置 |
+| `deviceProfile` | `linglong` 生成器的设备配置数组，每项包含 `device` 和 `profile` |
+
+### command 的输入输出
+
+`argv` 直接执行程序，不经过 shell。程序名可以是绝对路径，也可以通过可执行程序搜索找到。标准输出提供一份有效的 CDI 规范，类别和设备名取自该规范；标准错误用于诊断信息。
+
+`timeout` 限制单次命令执行及输出读取的总时长，默认 30 秒。例如，`"timeout": 60` 将限制设为 60 秒，`"timeout": 0` 或负数表示不限制执行时间。超时后终止生成器进程组并回收直接子进程，该源配置按生成失败处理，继续处理其他源配置，已领取的请求不会重新入队。此超时与 `refresh-pending --idle-timeout` 的队列空闲等待时间相互独立。
+
+输出可以是 YAML 或 JSON。YAML 读取使用第一份文档。`defaultDevice: "all"` 表示选择名为 `all` 的设备，`all` 的资源范围由生成工具输出决定。
+
+### 内置生成器的资源规则
+
+内置生成器需要 `kind`，以及 `profile` 或非空的 `deviceProfile`。未提供 `profile`，且 `deviceProfile` 缺失或为空时，报告缺少资源配置并跳过该配置。
+
+- 顶层 `profile` 对各设备提供公共资源配置。
+- `deviceProfile` 每项生成一个 CDI device，`device` 是最终设备名。
+- 未提供设备配置或数组为空时，公共配置生成一个设备，名称取 `defaultDevice`；省略时使用 `<配置名>-linglong`，例如 `vendor-linglong`。设备名必须符合 CDI 设备名规则。
+- `deviceNodes`、`mountFiles` 和 `env` 按公共配置在前、设备配置在后的顺序追加。
+- 设备级 `drm` 整体替换公共 `drm`；省略时继承公共值。
+- 设备配置数组非空时，`defaultDevice` 必须指向数组中声明的设备，不会额外生成一个默认设备；省略时选择第一个实际生成的设备。选中的设备生成失败时，不写入其默认启用引用。
+
+`drm` 使用对象表示匹配规则：
+
+| 字段 | 规则 |
+| --- | --- |
+| `kernelDriver` | 可省略；提供时按内核驱动名过滤 |
+| `pciIds` | 可省略或为空，表示不限制；支持 `1234:5678` 和 `1234:*`，多个条目为候选匹配项 |
+| `nodes` | `render`、`primary` 的数组；省略时选择两类，空数组表示跳过 DRM 结点选择 |
+| `required` | 可省略，默认 `false`；为 `true` 时，未匹配到 DRM 结点的 profile 会被跳过 |
+
+驱动名与 PCI 条件同时提供时，两者都需要满足。多个匹配结点可以属于同一个 CDI device。`required` 为 `true` 时，未匹配到 DRM 结点的 profile 被跳过，同配置的其它 profile 继续生成；全部被跳过时不产生任何产物。顶层 `profile` 中的选择器由设备配置继承。结点枚举失败时跳过对应设备。
+
+设备路径和挂载路径规则：
+
+| 配置项 | 宿主机路径 | 容器路径 |
+| --- | --- | --- |
+| `deviceNodes` 对象 | `hostPath`；省略时使用 `path` | `path` |
+| `mountFiles` 字符串 | 字符串经过变量替换后的路径 | 与宿主机路径相同 |
+| `mountFiles` 对象 | `hostPath` 经过变量替换后的路径 | `path`；省略时与宿主机路径相同 |
+
+挂载使用 `ro,nosuid,nodev,rbind,rprivate`。源路径可以是文件、目录等已存在路径。`required` 默认为 `true`；必需路径缺失时跳过对应设备，`required: false` 时只跳过缺失项。`mountFiles` 字符串项按必需路径处理。
+
+设备没有节点、挂载和环境变量时不生成产物。未匹配到 DRM 结点时，如果其他资源仍然存在，仍可生成设备。最终没有有效设备时，该配置不产生 CDI 和启用产物。
+
+`${LIB_DIR}` 只在 `mountFiles` 的宿主机路径中替换，表示目标系统默认库目录。构建变量 `LINGLONG_CDI_DRV_LIB_DIR` 提供默认值，运行时同名非空环境变量可以覆盖。`$$` 表示字面量 `$`，所以 `$${LIB_DIR}` 得到字面量 `${LIB_DIR}`。
+
+### 文件依赖监听规则
+
+`watchPathChanged` 的条目对应 systemd `PathChanged=`，一个配置的任意依赖变化都提交该配置的刷新请求。目录监听不递归；子目录内的变化需要由相应文件或子目录条目覆盖。语义见 [systemd.path](https://www.freedesktop.org/software/systemd/man/latest/systemd.path.html)。
+
+路径支持 systemd specifier：`%v` 表示运行中的内核版本，`%%` 表示字面量 `%`。路径不支持换行、回车、末尾空格或制表符，以及末尾反斜杠。示例中的监听项用于驱动文件和工具依赖；设备变化由外部事件源或手动刷新处理。
+
+inotify 不能可靠反映 `/sys/module/nvidia/version` 等虚拟文件的内容变化，这类文件不能替代设备或内核模块事件源，见 [inotify(7)](https://man7.org/linux/man-pages/man7/inotify.7.html)。
+
+### 运行时设备选择规则
+
+`devices` 接受字符串和指定规范文件的对象：
+
+```json
+{
+  "devices": [
+    "vendor.example/gpu=render",
+    {
+      "name": "other.example/gpu=gpu0",
+      "spec": "/etc/cdi/other-gpu.yaml"
+    }
+  ]
+}
+```
+
+字符串使用 `<kind>=<name>`；对象的 `name` 为完整引用，`spec` 绑定对应规范。普通配置的位置和应用级规则见 [`ll-cli` 运行时配置](../extra/runtime_config.md)。生成的 `cfg` 文件只提供设备选择，其中仅读取 `devices`。
+
+以下规则中的普通配置，是系统、用户、应用和实例配置按加载顺序合并后的结果。各配置文件的 `devices` 列表依次追加；空数组不会清除较早配置中的设备。
+
+设备选择按以下规则进行：
+
+1. 命令行出现 `--device` 时，使用这一组命令行设备；多个 `--device` 互相追加，同一完整设备名只取命令行中第一次出现的引用。
+2. 没有命令行设备时，普通配置中非空的 `devices` 与自动启用项合并。普通配置覆盖所有相同完整设备名的自动项，并按合并后的配置列表顺序选择第一次出现的引用；其他完整设备名的自动项继续保留。
+3. 合并后的普通配置显式包含 `"devices": []` 时，设备选择为空，也不使用自动启用项。若较早配置已添加设备，后续配置中的空数组不能使合并结果变空。
+4. 普通配置没有 `devices` 时，使用生成的自动启用项。没有设备选择时，`ll-cli` 在普通规范目录搜索 `nvidia.com/gpu=all`。显式的空设备列表不会进入这一探测。
+
+字符串设备引用依次搜索当前发布版本的 `spec`、`/etc/linglong/cdi`、`/etc/cdi`、`/var/run/cdi`。`--cdi-spec-dir` 指定普通规范搜索目录及其优先级。同一目录中的规范按文件名排序，选择第一个有效且匹配 `kind` 和 `name` 的规范；新增更高优先级的同名设备可能改变裸引用的选择结果。对象中的 `spec` 和命令行 `--cdi-spec` 直接绑定文件，不参与目录搜索；`--cdi-spec` 对之后出现的 `--device` 生效：
+
+```bash
+ll-cli run \
+  --cdi-spec /etc/cdi/vendor-a.yaml --device vendor.example/gpu=gpu0 \
+  --cdi-spec /etc/cdi/vendor-b.yaml --device vendor.example/gpu=gpu1 \
+  org.example.demo
+```
+
+相对的 `--cdi-spec-dir` 按调用时的工作目录解释；读取后将规范路径转换为绝对路径再保存到运行上下文，避免恢复上下文时依赖原工作目录。
+
+目录扫描遇到不可读或无效规范时告警并跳过。显式绑定文件读取失败或所选设备不存在时会报错。不同规范的设备编辑按最终设备列表顺序应用。

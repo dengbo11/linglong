@@ -236,7 +236,158 @@ ll-cli run org.example.demo -- bash
 
 ### Common Issues
 
-- CDI configuration format or path errors
-- Files/devices described in the CDI specification do not exist or have changed
-- Linyaps configuration format or path errors
-- Stale (residual) configuration
+### 4. Automatic Refresh Rules and Setup
+
+Systemd manages automatic refresh with these trigger rules:
+
+| Trigger | Refresh scope |
+| --- | --- |
+| System boot | All source configurations |
+| A source configuration is added, modified, or removed in `/etc/linglong/cdi-drv/` | All source configurations |
+| A dependency in a configuration's `watchPathChanged` changes | Only that configuration |
+| A refresh request is submitted | All configurations or the individual configuration requested |
+
+Enable refresh at boot, configuration-directory monitoring, and automatic request processing:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now ll-cdi-drv-config.path ll-cdi-drv-refresh.path ll-cdi-drv-config.service
+```
+
+Configuration refresh synchronizes and starts the watches declared by `watchPathChanged`; individual watches do not need manual enablement. After adding, removing, or replacing hardware, an administrator must refresh manually or an external event source must submit a request.
+
+The project's `91-linglong.preset` declares default enablement policy for these three entry points. Installation scripts can apply that policy, or administrators can enable them explicitly with the commands above. Installing a preset file alone does not immediately enable or start units.
+
+### 5. Update, Remove, and Diagnose
+
+When removing a driver, remove its source configuration. A refresh cleans up the corresponding watches and artifacts. To clean up immediately, run this after deleting the source configuration:
+
+```bash
+sudo ll-cdi-drv refresh nvidia
+```
+
+The maintainer must also update any manually declared device references in ordinary runtime configuration.
+
+To inspect refreshes executed through systemd:
+
+```bash
+journalctl -u ll-cdi-drv-config.service -u ll-cdi-drv-refresh.service
+systemctl status ll-cdi-drv-config.path ll-cdi-drv-refresh.path
+systemctl status ll-cdi-drv-watch@nvidia.path
+journalctl -u ll-cdi-drv-request@nvidia.service
+```
+
+For missing artifacts, inspect generator output, required paths, and DRM matching conditions. After resolving an error, refresh again or submit another request; failed requests are not retried automatically. If manual refresh works but file changes do not trigger it, check the fixed entry points and the watched paths in the dynamic `.path` units.
+
+## Specification
+
+Source fields are defined in `libs/cdi_drv/schema.json` in the source tree. This section describes configuration semantics and runtime device selection rules.
+
+### Source Configuration Fields
+
+Hidden files and files with invalid configuration names are excluded from configuration enumeration. Each valid `.json` filename identifies an independent configuration. Source loading handles regular files and skips directories and symbolic links.
+
+| Field | Type and meaning |
+| --- | --- |
+| `version` | Required string with value `"1"` |
+| `generator` | Required; `command` or `linglong` |
+| `autoEnable` | Boolean, defaults to `true`; controls whether this configuration emits its default device reference |
+| `defaultDevice` | Final device name to enable by default; names the single builtin device when device profiles are absent. See below for omission behavior |
+| `watchPathChanged` | Absolute dependency paths such as driver files, libraries, and generator tools |
+| `argv` | Program and argument array for `command`; the first entry is a nonempty executable name |
+| `timeout` | Execution timeout for the `command` generator in integer seconds, default `30`; nonpositive values disable the timeout |
+| `kind` | Device class for `linglong`, in `<vendor>/<class>` format |
+| `profile` | Shared resources for the `linglong` generator |
+| `deviceProfile` | Device configuration array for `linglong`, each containing `device` and `profile` |
+
+### Command Input and Output
+
+`argv` executes the program directly, without a shell. Its executable can be an absolute path or a command found by executable lookup. Standard output provides one valid CDI specification, which determines the kind and device names. Standard error carries diagnostics.
+
+`timeout` limits the total time spent running a command and reading its output, defaulting to 30 seconds. For example, `"timeout": 60` sets a 60-second limit, while zero or a negative value disables the timeout. On timeout, the generator process group is terminated and the direct child is reaped. That source is treated as a generation failure, other sources continue, and claimed requests are not requeued. This timeout is independent of the queue idle interval configured by `refresh-pending --idle-timeout`.
+
+The output can be YAML or JSON. YAML loading uses the first document. `defaultDevice: "all"` selects the device named `all`; the generator's output defines which resources it contains.
+
+### Builtin Resource Rules
+
+The builtin generator requires `kind` and either `profile` or a nonempty `deviceProfile`. If `profile` is absent and `deviceProfile` is absent or empty, it reports the missing resource configuration and skips that configuration.
+
+- The top-level `profile` provides shared resources to each device.
+- Each `deviceProfile` entry generates one CDI device, with `device` as its final name.
+- When device profiles are absent or empty, the shared profile generates one device named by `defaultDevice`. If omitted, its name is `<configuration name>-linglong`, such as `vendor-linglong`. The name must satisfy CDI device name rules.
+- `deviceNodes`, `mountFiles`, and `env` append shared entries before device-specific entries.
+- A device-level `drm` replaces the entire shared selector. Omitting it inherits the shared value.
+- With a nonempty device profile array, `defaultDevice` must identify a device declared in that array; it does not create an additional default device. If omitted, the first device actually generated is selected. If the selected device fails generation, no default reference for it is emitted.
+
+`drm` is an object describing matching rules:
+
+| Field | Rule |
+| --- | --- |
+| `kernelDriver` | Optional; filters by kernel driver name when present |
+| `pciIds` | Optional or empty for unrestricted IDs. Supports `1234:5678` and `1234:*`; entries are alternative matches |
+| `nodes` | An array containing `render` and/or `primary`. Omission selects both; an empty array skips DRM node selection |
+| `required` | Optional, defaults to `false`. When true, a profile that matches no DRM node is skipped |
+
+When both driver and PCI filters are provided, both must match. Multiple matching nodes can belong to one CDI device. With `required: true`, a profile that matches no DRM node is skipped while the other profiles continue; if every profile is skipped, no artifacts are emitted. A selector in the top-level `profile` is inherited by device profiles. Node enumeration failures skip the corresponding device.
+
+Device and mount paths follow these rules:
+
+| Entry | Host path | Container path |
+| --- | --- | --- |
+| `deviceNodes` object | `hostPath`, or `path` when omitted | `path` |
+| `mountFiles` string | The string after variable expansion | Same as the host path |
+| `mountFiles` object | `hostPath` after variable expansion | `path`, or the host path when omitted |
+
+Mount options are `ro,nosuid,nodev,rbind,rprivate`. Sources can be existing files, directories, or other supported paths. `required` defaults to `true`. A missing required path skips the corresponding device; `required: false` skips only the missing entry. String entries in `mountFiles` are required paths.
+
+A device with no nodes, mounts, or environment variables produces no artifact. A device can still be generated without matching DRM nodes when it has other resources. A configuration with no valid devices emits neither CDI nor device-default artifacts.
+
+`${LIB_DIR}` expands only in host source paths in `mountFiles`, identifying the target system's default library directory. The build variable `LINGLONG_CDI_DRV_LIB_DIR` provides the default, and a nonempty runtime environment variable of the same name overrides it. `$$` denotes a literal `$`, so `$${LIB_DIR}` produces the literal text `${LIB_DIR}`.
+
+### File Dependency Watch Rules
+
+Entries in `watchPathChanged` map to systemd `PathChanged=`. Any declared dependency change submits a request for that configuration. Directory watches are not recursive; appropriate file or subdirectory entries must cover changes within subdirectories. See [systemd.path](https://www.freedesktop.org/software/systemd/man/latest/systemd.path.html) for the semantics.
+
+Paths support systemd specifiers: `%v` is the running kernel release, and `%%` is a literal `%`. Newlines, carriage returns, trailing spaces or tabs, and trailing backslashes are unsupported. The examples watch driver-file and tool dependencies; external event sources or manual refresh handle hardware changes.
+
+inotify does not reliably report content changes to virtual files such as `/sys/module/nvidia/version`. These files cannot substitute for device or kernel module event sources. See [inotify(7)](https://man7.org/linux/man-pages/man7/inotify.7.html).
+
+### Runtime Device Selection Rules
+
+`devices` accepts strings and objects naming a specification file:
+
+```json
+{
+  "devices": [
+    "vendor.example/gpu=render",
+    {
+      "name": "other.example/gpu=gpu0",
+      "spec": "/etc/cdi/other-gpu.yaml"
+    }
+  ]
+}
+```
+
+Strings use `<kind>=<name>`. An object's `name` is the qualified reference, and `spec` binds the specification. See [`ll-cli` runtime configuration](../extra/runtime_config.md) for ordinary configuration locations and application-specific rules. Generated `cfg` files provide device selection; only `devices` is read from them.
+
+In these rules, ordinary configuration means the result of merging system, user, application, and instance configurations in loading order. Their `devices` lists append to each other; an empty array does not clear devices from earlier configurations.
+
+Device selection follows these rules:
+
+1. When `--device` is present, its command-line devices are used. Repeated `--device` options append to each other; only the first command-line reference for each qualified name is selected.
+2. Without command-line devices, a nonempty ordinary `devices` list merges with generated defaults. Ordinary entries override all generated references with the same qualified name, and the first reference in the merged ordinary configuration list is selected. Defaults with other qualified names are preserved.
+3. An explicit `"devices": []` in the merged ordinary configuration selects no devices, including generated defaults. If an earlier configuration added devices, an empty array in a later configuration cannot make the merged list empty.
+4. When ordinary configuration has no `devices`, generated defaults are used. With no device selection, `ll-cli` searches ordinary specification directories for `nvidia.com/gpu=all`. An explicit empty list does not enter this probe.
+
+String references search the active generation's `spec` directory, then `/etc/linglong/cdi`, `/etc/cdi`, and `/var/run/cdi`. `--cdi-spec-dir` selects the ordinary specification directories in priority order. Files within each directory are sorted by filename; the first valid specification matching both `kind` and `name` wins. Adding a higher-priority matching device may change the result of an unbound reference. An object's `spec` and the command-line `--cdi-spec` bind a file directly without directory searching. `--cdi-spec` applies to subsequent `--device` options:
+
+```bash
+ll-cli run \
+  --cdi-spec /etc/cdi/vendor-a.yaml --device vendor.example/gpu=gpu0 \
+  --cdi-spec /etc/cdi/vendor-b.yaml --device vendor.example/gpu=gpu1 \
+  org.example.demo
+```
+
+Relative `--cdi-spec-dir` paths are interpreted against the invocation's working directory. Specification paths are converted to absolute paths before being stored in the run context, so restoring a context does not depend on the original working directory.
+
+Directory scans skip unreadable or invalid specifications with warnings. Explicit specification read failures and missing selected devices produce errors. Device edits from different specifications apply in the final device-list order.
